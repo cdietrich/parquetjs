@@ -833,17 +833,18 @@ function encodeFooter(
       schemaElem.logicalType = new parquet_thrift.LogicalType(field.logicalType);
     }
 
-    if (field.originalType) {
-      schemaElem.converted_type = parquet_thrift.ConvertedType[field.originalType];
-    } else if (schemaElem.logicalType) {
-      schemaElem.converted_type = convertedTypeFromLogicalType(schemaElem.logicalType);
+    const originalType =
+      field.originalType ??
+      (schemaElem.logicalType && parquet_types.originalTypeFromLogicalType(schemaElem.logicalType));
+    if (originalType) {
+      schemaElem.converted_type = parquet_thrift.ConvertedType[originalType];
     }
 
     // Support Decimal
     switch (schemaElem.converted_type) {
       case ConvertedType.DECIMAL:
-        schemaElem.precision = field.precision ?? schemaElem.logicalType?.DECIMAL?.precision;
-        schemaElem.scale = field.scale ?? schemaElem.logicalType?.DECIMAL?.scale ?? 0;
+        schemaElem.precision = field.precision;
+        schemaElem.scale = field.scale || 0;
         break;
     }
 
@@ -858,33 +859,4 @@ function encodeFooter(
   footerEncoded.writeUInt32LE(metadataEncoded.length, metadataEncoded.length);
   footerEncoded.write(PARQUET_MAGIC, metadataEncoded.length + 4);
   return footerEncoded;
-}
-
-/**
- * Legacy ConvertedType matching a LogicalType, for readers that predate LogicalType.
- * See https://github.com/apache/parquet-format/blob/master/LogicalTypes.md
- */
-function convertedTypeFromLogicalType(logicalType: parquet_thrift.LogicalType): ConvertedType | undefined {
-  if (logicalType.STRING) return ConvertedType.UTF8;
-  if (logicalType.MAP) return ConvertedType.MAP;
-  if (logicalType.LIST) return ConvertedType.LIST;
-  if (logicalType.ENUM) return ConvertedType.ENUM;
-  if (logicalType.DECIMAL) return ConvertedType.DECIMAL;
-  if (logicalType.DATE) return ConvertedType.DATE;
-  if (logicalType.JSON) return ConvertedType.JSON;
-  if (logicalType.BSON) return ConvertedType.BSON;
-  if (logicalType.TIME) {
-    if (logicalType.TIME.unit.MILLIS) return ConvertedType.TIME_MILLIS;
-    if (logicalType.TIME.unit.MICROS) return ConvertedType.TIME_MICROS;
-  }
-  // Also written for isAdjustedToUTC=false, as LogicalTypes.md asks for older readers
-  if (logicalType.TIMESTAMP) {
-    if (logicalType.TIMESTAMP.unit.MILLIS) return ConvertedType.TIMESTAMP_MILLIS;
-    if (logicalType.TIMESTAMP.unit.MICROS) return ConvertedType.TIMESTAMP_MICROS;
-  }
-  if (logicalType.INTEGER) {
-    const { bitWidth, isSigned } = logicalType.INTEGER;
-    return ConvertedType[`${isSigned ? 'INT' : 'UINT'}_${bitWidth}` as keyof typeof ConvertedType];
-  }
-  return undefined;
 }
