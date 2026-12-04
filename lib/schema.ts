@@ -174,6 +174,11 @@ function buildFields(schema: SchemaDefinition, rLevelParentMax?: number, dLevelP
     }
 
     // A TIME logical type picks the primitive type itself, so the declared type has to agree with it
+    // TODO(review): before this change a TIME logical type silently overrode the declared type
+    // (e.g. `type: 'INT64'` + TIME(MILLIS) was written as a valid INT32 TIME_MILLIS column), so
+    // this check can't prevent an invalid file, it only rejects schemas that used to work.
+    // The spec requires INT32 for MILLIS and parquet-rs rejects INT64 + TIME(MILLIS), but it never
+    // derives the physical type. Keep this check (breaking) or drop it and keep the override?
     if (opts.logicalType?.TIME && opts.type !== typeDef.primitiveType && opts.type !== typeDef.originalType) {
       fieldErrors.push(`invalid logical type TIME for Column: ${nameWithPath}, does not match type ${opts.type}`);
     }
