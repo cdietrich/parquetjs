@@ -358,6 +358,8 @@ function errorsForLogicalType(
     if (!GROUP_LOGICAL_TYPES.includes(name)) {
       errors.push(`${prefix}, can not annotate a group`);
     }
+    const structureError = (name === 'LIST' || name === 'MAP') && errorForListOrMapStructure(name, field);
+    if (structureError) errors.push(`${prefix}, ${structureError}`);
     return errors;
   }
 
@@ -393,6 +395,26 @@ function errorsForLogicalType(
   }
 
   return errors;
+}
+
+/**
+ * The 3-level structure LogicalTypes.md requires below a LIST or MAP group: a single repeated group, holding one
+ * element field (LIST), or a required key field and an optional value field (MAP).
+ */
+function errorForListOrMapStructure(name: 'LIST' | 'MAP', field: ParquetField): string | undefined {
+  const children = Object.values(field.fields ?? {});
+  const repeated = children[0];
+  if (children.length !== 1 || repeated.repetitionType !== 'REPEATED' || !repeated.isNested) {
+    return 'must contain a single repeated group';
+  }
+  const fields = Object.values(repeated.fields ?? {});
+  if (name === 'LIST' && fields.length !== 1) {
+    return 'the repeated group must contain a single element field';
+  }
+  if (name === 'MAP' && (fields.length > 2 || repeated.fields?.key?.repetitionType !== 'REQUIRED')) {
+    return 'the repeated group must contain a required key field and at most a value field';
+  }
+  return undefined;
 }
 
 /** Largest DECIMAL precision a primitive type can hold, following parquet-rs */

@@ -83,49 +83,65 @@ function unsignedBitWidth(field: ParquetField | Options): 32 | 64 | undefined {
   return integer.bitWidth === 32 || integer.bitWidth === 64 ? integer.bitWidth : undefined;
 }
 
+/** An integer given as a bigint, an integral number or an integer string; undefined for anything else */
+function toInteger(value: unknown): bigint | undefined {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') return Number.isInteger(value) ? BigInt(value) : undefined;
+  if (typeof value === 'string' && value.trim() !== '') {
+    try {
+      return BigInt(value);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 /**
- * A field typed only by a logical type is written by its primitive type. Check that a value also fits the
- * logical type, so the file doesn't record a type that its data breaks. Returns the value to compare for
- * statistics: unsigned 32/64-bit values as unsigned, since readers order them that way.
+ * A field typed by a logical type but not by a field type takes its values as the primitive type stores them.
+ * On INT32/INT64 that is an integer (days, milliseconds, an unscaled decimal, ...), so a Date or 1.5 is rejected,
+ * and the integer must fit the logical type: "Implementations must not write values that are larger than the
+ * annotation allows" (LogicalTypes.md). Returns the value to compare for statistics, as a number for INT32 and a
+ * bigint for INT64: unsigned values as unsigned, which is their sort order.
+ * TIME is left out: it takes { value, unit, isAdjustedToUTC } objects (see createTimeField).
  */
 export function checkLogicalTypeValue(field: ParquetField, value: unknown): unknown {
   const logicalType = field.logicalType;
-  if (!logicalType || field.originalType) return value;
+  if (!logicalType || field.originalType || logicalType.TIME) return value;
+  if (field.primitiveType !== 'INT32' && field.primitiveType !== 'INT64') return value;
 
-  const bitWidth = unsignedBitWidth(field);
-  if (bitWidth) {
-    // Also accepts the signed value with the same bits, which is how ParquetReader reads it back
-    let v: bigint | undefined;
-    try {
-      v = BigInt(value as bigint | number | string);
-    } catch {
-      // reported below
+  const { INTEGER, DECIMAL } = logicalType;
+  const primitiveBits = field.primitiveType === 'INT32' ? 32 : 64;
+  let label = Object.keys(logicalType).find((key) => logicalType[key as keyof LogicalType] != null) ?? '';
+  let min = -(2n ** BigInt(primitiveBits - 1));
+  let max = 2n ** BigInt(primitiveBits - 1) - 1n;
+  if (INTEGER) {
+    const bitWidth = BigInt(INTEGER.bitWidth);
+    label = `${INTEGER.isSigned ? 'INT' : 'UINT'}${INTEGER.bitWidth}`;
+    if (INTEGER.isSigned) {
+      min = -(2n ** (bitWidth - 1n));
+      max = 2n ** (bitWidth - 1n) - 1n;
+    } else {
+      // Unsigned 32/64-bit values also accept the signed value with the same bits, how ParquetReader reads them
+      min = bitWidth >= 32n ? -(2n ** (bitWidth - 1n)) : 0n;
+      max = 2n ** bitWidth - 1n;
     }
-    if (v === undefined || v < -(2n ** BigInt(bitWidth - 1)) || v >= 2n ** BigInt(bitWidth)) {
-      throw new Error(`invalid value for UINT${bitWidth}: ${value}`);
-    }
-    const unsigned = BigInt.asUintN(bitWidth, v);
-    return bitWidth === 32 ? Number(unsigned) : unsigned;
+  } else if (DECIMAL) {
+    label = `DECIMAL(${DECIMAL.precision}, ${DECIMAL.scale})`;
+    max = 10n ** BigInt(DECIMAL.precision) - 1n;
+    min = -max;
   }
 
-  if (logicalType.INTEGER) {
-    const originalType = originalTypeFromLogicalType(logicalType);
-    if (originalType) toPrimitive(originalType, value, field);
-  } else if (logicalType.DECIMAL && (field.primitiveType === 'INT32' || field.primitiveType === 'INT64')) {
-    // INT32 and INT64 decimals take the unscaled integer
-    const { precision, scale } = logicalType.DECIMAL;
-    let unscaled: bigint;
-    try {
-      unscaled = BigInt(value as bigint | number | string);
-    } catch {
-      throw new Error(`invalid value for DECIMAL(${precision}, ${scale}): ${value}, expected an unscaled integer`);
-    }
-    const limit = 10n ** BigInt(precision);
-    if (unscaled <= -limit || unscaled >= limit) {
-      throw new Error(`invalid value for DECIMAL(${precision}, ${scale}): ${value}, has more than ${precision} digits`);
-    }
+  const integer = toInteger(value);
+  if (integer === undefined) {
+    throw new Error(`invalid value for ${label}: ${value}, expected ${DECIMAL ? 'an unscaled integer' : 'an integer'}`);
   }
-  return value;
+  if (integer < min || integer > max) {
+    const detail = DECIMAL ? `, has more than ${DECIMAL.precision} digits` : '';
+    throw new Error(`invalid value for ${label}: ${value}${detail}`);
+  }
+  const ordered = INTEGER && !INTEGER.isSigned ? BigInt.asUintN(INTEGER.bitWidth, integer) : integer;
+  return primitiveBits === 32 ? Number(ordered) : ordered;
 }
 
 /** The value as the primitive type stores it: unsigned 32/64-bit values as the signed value with the same bits */

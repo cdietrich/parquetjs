@@ -390,6 +390,28 @@ describe('Logical type values', function () {
     );
   });
 
+  it('rejects values that are not integers on INT32/INT64', async function () {
+    const timestamp = new LogicalType({
+      TIMESTAMP: new TimestampType({ isAdjustedToUTC: true, unit: MICROS }),
+    });
+    await rejects(
+      { type: 'INT64', logicalType: timestamp },
+      new Date(1000),
+      'invalid value for TIMESTAMP: ' + new Date(1000) + ', expected an integer'
+    );
+    await rejects(
+      { type: 'INT32', logicalType: int(32, true) },
+      1.5,
+      'invalid value for INT32: 1.5, expected an integer'
+    );
+    await rejects({ type: 'INT32', logicalType: int(8, true) }, '', 'invalid value for INT8: , expected an integer');
+  });
+
+  it('accepts integers given as strings, and writes them as numbers', async function () {
+    await write({ type: 'INT32', logicalType: int(8, true) }, '-5');
+    await write({ type: 'INT64', logicalType: int(64, false) }, '18446744073709551615');
+  });
+
   it('accepts INT32/INT64 DECIMAL values within the precision', async function () {
     await write({ type: 'INT32', logicalType: decimal(5, 2) }, -99999);
     await write({ type: 'INT64', logicalType: decimal(12, 2) }, 999999999999n);
@@ -567,6 +589,27 @@ const INVALID_FIELDS: [string, FieldDefinition, string | RegExp][] = [
     'a logical type that is missing a required field',
     { type: 'INT64', logicalType: { TIMESTAMP: { unit: MICROS } } as LogicalType },
     'invalid logical type for Column: col, Required field isAdjustedToUTC is unset!',
+  ],
+  [
+    'LIST on a group without a repeated group',
+    { logicalType: new LogicalType({ LIST: new ListType() }), fields: { element: { type: 'INT32' } } },
+    'invalid logical type LIST for Column: col, must contain a single repeated group',
+  ],
+  [
+    'LIST with two element fields',
+    {
+      logicalType: new LogicalType({ LIST: new ListType() }),
+      fields: { list: { repeated: true, fields: { a: { type: 'INT32' }, b: { type: 'INT32' } } } },
+    },
+    'invalid logical type LIST for Column: col, the repeated group must contain a single element field',
+  ],
+  [
+    'MAP with an optional key',
+    {
+      logicalType: new LogicalType({ MAP: new MapType() }),
+      fields: { key_value: { repeated: true, fields: { key: { type: 'UTF8', optional: true } } } },
+    },
+    'invalid logical type MAP for Column: col, the repeated group must contain a required key field',
   ],
 ];
 
