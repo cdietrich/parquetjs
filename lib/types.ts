@@ -125,18 +125,23 @@ function toInteger(value: unknown): bigint | undefined {
  * annotation allows" (LogicalTypes.md). Returns the value to compare for statistics, as a number for INT32 and a
  * bigint for INT64: unsigned values as unsigned, which is their sort order.
  * TIME is left out: it takes { value, unit, isAdjustedToUTC } objects (see createTimeField). UNKNOWN takes no
- * values at all. A DECIMAL on BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY takes bytes, checked against the precision.
+ * values at all. A DECIMAL on BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY takes bytes, checked against the precision, also
+ * with `type: 'DECIMAL'`.
  */
 export function checkLogicalTypeValue(field: ParquetField, value: unknown): unknown {
   const logicalType = field.logicalType;
+  // DECIMAL bytes, with the field type or only the logical type: both annotate the precision
+  if (
+    (logicalType?.DECIMAL || field.originalType === 'DECIMAL') &&
+    (field.primitiveType === 'BYTE_ARRAY' || field.primitiveType === 'FIXED_LEN_BYTE_ARRAY')
+  ) {
+    checkDecimalBytes(field.precision!, field.scale ?? 0, value);
+    return value;
+  }
   if (!logicalType || field.originalType || logicalType.TIME) return value;
   if (logicalType.UNKNOWN) {
     // "The UNKNOWN type can be used to annotate a column that is always null"
     throw new Error(`invalid value for UNKNOWN: ${value}, the column is always null`);
-  }
-  if (logicalType.DECIMAL && (field.primitiveType === 'BYTE_ARRAY' || field.primitiveType === 'FIXED_LEN_BYTE_ARRAY')) {
-    checkDecimalBytes(logicalType.DECIMAL.precision, logicalType.DECIMAL.scale, value);
-    return value;
   }
   if (field.primitiveType !== 'INT32' && field.primitiveType !== 'INT64') return value;
 

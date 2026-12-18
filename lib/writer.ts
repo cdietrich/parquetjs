@@ -389,19 +389,21 @@ function encodeValues(type: string, encoding: ParquetCodec, values: number[], op
   return parquet_codec[encoding].encodeValues(type, values, opts);
 }
 
+/**
+ * A value as the column stores it, through the same conversion as the data in shredRecord: a string as its UTF-8
+ * bytes, a Date as a number of the column's unit, a TIME object as its integer, an unsigned value as the signed
+ * value with the same bits
+ */
+function storedValue(value: unknown, column: ParquetField | Options): unknown {
+  const type = column.originalType || column.primitiveType;
+  return parquet_types.toPrimitive(type, parquet_types.toStoredLogicalTypeValue(column, value), column);
+}
+
 function encodeStatisticsValue(value: any, column: ParquetField | Options) {
   if (value === undefined) {
     return Buffer.alloc(0);
   }
-  if (column.originalType) {
-    value = parquet_types.toPrimitive(column.originalType, value, column);
-  } else {
-    value = parquet_types.toStoredLogicalTypeValue(column, value);
-  }
-  if (typeof value === 'string' && column.primitiveType === 'BYTE_ARRAY') {
-    // As the values are written. Thrift would otherwise write the low byte of each UTF-16 code unit.
-    value = Buffer.from(value, 'utf8');
-  }
+  value = storedValue(value, column);
   if (column.primitiveType !== 'BYTE_ARRAY') {
     value = encodeValues(column.primitiveType!, 'PLAIN', [value], column);
   }
@@ -425,16 +427,23 @@ function encodeStatistics(statistics: parquet_thrift.Statistics, column: Parquet
 }
 
 /**
- * The key a column's min and max are ordered by. On BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY that is the bytes, in
- * unsigned byte-wise order (STRING, ENUM, JSON, BSON, UUID), with strings as their UTF-8 bytes: JavaScript orders
- * strings by UTF-16 code units, which puts U+E000 after U+10000. A DECIMAL given as bytes orders by the signed
- * number they encode (LogicalTypes.md). Values of other columns, such as numbers given as strings, compare as given.
+ * The key a column's min and max are ordered by: the stored value, in the order of the column's type, so that
+ * values given in different forms ('10' and 9, a Date and microseconds, TIME objects) compare by what is written.
+ * - BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY: unsigned byte-wise (STRING, ENUM, JSON, BSON, UUID); strings by their UTF-8
+ *   bytes, as JavaScript would order them by UTF-16 code units, which puts U+E000 after U+10000
+ * - DECIMAL stored as bytes: the signed number they encode (LogicalTypes.md)
+ * - unsigned integers: unsigned, although they are stored as the signed value with the same bits
  */
 function statisticsKey(value: unknown, column: ParquetField | Options): unknown {
-  if (column.primitiveType !== 'BYTE_ARRAY' && column.primitiveType !== 'FIXED_LEN_BYTE_ARRAY') return value;
-  const bytes = typeof value === 'string' ? Buffer.from(value, 'utf8') : value;
-  if (!parquet_types.isUint8Array(bytes)) return value;
-  return column.logicalType?.DECIMAL ? parquet_types.decimalFromBytes(bytes) : bytes;
+  const stored = storedValue(value, column);
+  if (column.primitiveType === 'BYTE_ARRAY' || column.primitiveType === 'FIXED_LEN_BYTE_ARRAY') {
+    const isDecimal = column.logicalType?.DECIMAL || column.originalType === 'DECIMAL';
+    return isDecimal ? parquet_types.decimalFromBytes(stored as Uint8Array) : stored;
+  }
+  if (parquet_types.isUnsignedInteger(column)) {
+    return BigInt.asUintN(column.primitiveType === 'INT32' ? 32 : 64, BigInt(stored as number | bigint));
+  }
+  return stored;
 }
 
 function isGreater(a: unknown, b: unknown): boolean {
@@ -482,6 +491,11 @@ async function encodePages(
     if (opts.bloomFilters && columnPath in opts.bloomFilters) {
       const splitBlockBloomFilter = opts.bloomFilters[columnPath];
       values.values!.forEach((v) => splitBlockBloomFilter.insert(v));
+      // Unsigned values are stored as the signed value with the same bits, which ParquetReader returns; also add
+      // them as written, so that checking either form finds them
+      if (parquet_types.isUnsignedInteger(field)) {
+        values.distinct_values!.forEach((v) => splitBlockBloomFilter.insert(v as number | bigint));
+      }
     }
 
     let statistics: parquet_thrift.Statistics = {};

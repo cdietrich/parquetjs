@@ -521,6 +521,57 @@ describe('Logical type values', function () {
     expect(element.logicalType!.VARIANT!.specification_version).to.equal(1);
   });
 
+  it('computes statistics from the stored values', async function () {
+    const time = (unit: TimeUnit) => new LogicalType({ TIME: new TimeType({ isAdjustedToUTC: true, unit }) });
+    const schema = new ParquetSchema({
+      int64: { type: 'INT64' },
+      timestamp: { type: 'TIMESTAMP_MICROS' },
+      millis: { type: 'INT32', logicalType: time(MILLIS) },
+      nanos: { type: 'INT64', logicalType: time(NANOS) },
+      decimal: { type: 'DECIMAL', typeLength: 2, precision: 4, scale: 2 },
+    });
+    const timeValue = (value: number, unit: string) => ({ value: BigInt(value), unit, isAdjustedToUTC: true });
+    const rows = [500, 100, 900].map((v, i) => ({
+      // as text '10' < '100' < '9'
+      int64: ['9', '10', '100'][i],
+      // a Date of 1 ms is 1000 microseconds, more than 900
+      timestamp: i === 0 ? new Date(1) : BigInt(v),
+      millis: timeValue(v, 'MILLIS'),
+      nanos: timeValue(v, 'NANOS'),
+      // -0.01, 0.01 and 0.02
+      decimal: Buffer.from(['ffff', '0001', '0002'][i], 'hex'),
+    }));
+    expect(await footerStatistics(schema, rows, 'logical-type-stored-statistics.parquet')).to.deep.equal({
+      int64: ['0900000000000000', '6400000000000000'],
+      timestamp: ['6400000000000000', 'e803000000000000'],
+      millis: ['64000000', '84030000'],
+      nanos: ['6400000000000000', '8403000000000000'],
+      decimal: ['ffff', '0002'],
+    });
+  });
+
+  it('checks DECIMAL bytes against the precision with the DECIMAL field type too', async function () {
+    await rejects(
+      { type: 'DECIMAL', typeLength: 2, precision: 4, scale: 2 },
+      Buffer.from('7fff', 'hex'),
+      'invalid value for DECIMAL(4, 2): 7fff (32767), has more than 4 digits'
+    );
+  });
+
+  it('finds unsigned values in the bloom filter as written and as read back', async function () {
+    const schema = new ParquetSchema({ u32: { type: 'INT32', logicalType: int(32, false) } });
+    const writer = await ParquetWriter.openFile(schema, 'logical-type-unsigned-bloom.parquet', {
+      bloomFilters: [{ column: 'u32' }],
+    });
+    await writer.appendRow({ u32: 2 ** 32 - 1 });
+    await writer.close();
+    const reader = await ParquetReader.openFile('logical-type-unsigned-bloom.parquet');
+    const [{ sbbf }] = (await reader.getBloomFiltersFor(['u32'])).u32;
+    expect(await sbbf.check(2 ** 32 - 1), 'as written').to.equal(true);
+    expect(await sbbf.check(-1), 'as read back').to.equal(true);
+    await reader.close();
+  });
+
   it('rejects values that are not integers on INT32/INT64', async function () {
     const timestamp = new LogicalType({
       TIMESTAMP: new TimestampType({ isAdjustedToUTC: true, unit: MICROS }),
@@ -803,6 +854,14 @@ const INVALID_FIELDS: [string, FieldDefinition, string | RegExp][] = [
   [
     'VARIANT without metadata',
     { logicalType: new LogicalType({ VARIANT: new VariantType() }), fields: { value: { type: 'BYTE_ARRAY' } } },
+    'invalid logical type VARIANT for Column: col, must contain a required BYTE_ARRAY field named metadata',
+  ],
+  [
+    'VARIANT with a UTF8 metadata field',
+    {
+      logicalType: new LogicalType({ VARIANT: new VariantType() }),
+      fields: { metadata: { type: 'UTF8' }, value: { type: 'BYTE_ARRAY' } },
+    },
     'invalid logical type VARIANT for Column: col, must contain a required BYTE_ARRAY field named metadata',
   ],
   [

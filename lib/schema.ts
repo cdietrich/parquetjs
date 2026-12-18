@@ -422,11 +422,16 @@ function errorForGroupStructure(name: string, field: ParquetField): string | und
 
   if (name === 'VARIANT') {
     const { metadata, value, typed_value } = field.fields ?? {};
-    if (metadata?.primitiveType !== 'BYTE_ARRAY' || metadata.repetitionType !== 'REQUIRED') {
+    // Plain binary: the metadata and value components are not strings
+    if (metadata?.primitiveType !== 'BYTE_ARRAY' || metadata.originalType || metadata.repetitionType !== 'REQUIRED') {
       return 'must contain a required BYTE_ARRAY field named metadata';
     }
     const valueRepetitions = typed_value ? ['REQUIRED', 'OPTIONAL'] : ['REQUIRED'];
-    if (value?.primitiveType !== 'BYTE_ARRAY' || !valueRepetitions.includes(value.repetitionType)) {
+    if (
+      value?.primitiveType !== 'BYTE_ARRAY' ||
+      value.originalType ||
+      !valueRepetitions.includes(value.repetitionType)
+    ) {
       return 'must contain a BYTE_ARRAY field named value, required unless the group also has a typed_value field';
     }
     return undefined;
