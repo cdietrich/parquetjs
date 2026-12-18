@@ -127,12 +127,13 @@ var schema = new parquet.ParquetSchema({
 ```
 
 - Values are given as the primitive type stores them: `INT64` + `TIMESTAMP(MICROS)` takes the microseconds, and `INT32`/`INT64` + `DECIMAL` takes the unscaled integer. This differs from `type: 'TIMESTAMP_MICROS'` (takes a `Date`) and `type: 'DECIMAL'` (takes the decimal number). `TIME` is the exception: it takes `{ value, unit, isAdjustedToUTC }`, as `createTimeField` builds it.
-- On `INT32`/`INT64`, a value must be an integer (a `Date` or `1.5` is rejected) that fits the logical type: the `INTEGER` bit width, or the `DECIMAL` precision. This is checked when a row is appended.
+- On `INT32`/`INT64`, a value must be an integer (a `Date` or `1.5` is rejected) that fits the logical type: the `INTEGER` bit width, or the `DECIMAL` precision. A `DECIMAL` on `BYTE_ARRAY`/`FIXED_LEN_BYTE_ARRAY` takes the unscaled value as big-endian two's-complement bytes, also checked against the precision. This is checked when a row is appended.
 - `ParquetSchema` throws when the logical type doesn't fit the field: a different converted type (`type: 'UTF8'` with `JSON`), a primitive type it can't annotate (`STRING` on `INT64`), or a `DECIMAL` precision or scale that differs from the field's.
 - `ParquetReader` reads these columns back as their primitive values; it doesn't apply the logical type yet.
 - Unsigned 32- and 64-bit `INTEGER` values take the full unsigned range. They are stored with the same bits as a signed value, which is how `ParquetReader` reads them back (`2 ** 32 - 1` as `-1`); that signed value is accepted when writing too.
-- `FLOAT16` columns are written without statistics, even with `statistics: true`, because min and max would be compared as bytes.
-- `UNKNOWN` columns take only nulls.
+- `FLOAT16`, `GEOMETRY` and `GEOGRAPHY` columns are written without statistics, even with `statistics: true`: `FLOAT16` min and max would be compared as bytes, and the other two have no sort order.
+- `DECIMAL` statistics on `BYTE_ARRAY`/`FIXED_LEN_BYTE_ARRAY` are ordered by the signed value, string statistics by their UTF-8 bytes.
+- `UNKNOWN` fields must be optional and take only nulls.
 - `LIST`, `MAP` and `VARIANT` need the group structure LogicalTypes.md describes, including its field names (`list`/`element`, `key_value`/`key`/`value`, `metadata`/`value`).
 - `TIMESTAMP` is supported on `INT64` only, not on the 12-byte `FIXED_LEN_BYTE_ARRAY` the specification also allows.
 

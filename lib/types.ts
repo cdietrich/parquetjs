@@ -83,6 +83,27 @@ function unsignedBitWidth(field: ParquetField | Options): 32 | 64 | undefined {
   return integer.bitWidth === 32 || integer.bitWidth === 64 ? integer.bitWidth : undefined;
 }
 
+/** The signed number a DECIMAL stores in BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY: big-endian two's complement */
+export function decimalFromBytes(bytes: Uint8Array): bigint {
+  if (bytes.length === 0) return 0n;
+  return BigInt.asIntN(bytes.length * 8, BigInt('0x' + Buffer.from(bytes).toString('hex')));
+}
+
+/** A DECIMAL on BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY takes the unscaled value as bytes, which must fit the precision */
+function checkDecimalBytes(precision: number, scale: number, value: unknown) {
+  const label = `DECIMAL(${precision}, ${scale})`;
+  if (!isUint8Array(value)) {
+    throw new Error(`invalid value for ${label}: ${value}, expected the unscaled value as big-endian bytes`);
+  }
+  const bytes = Buffer.from(value);
+  const unscaled = decimalFromBytes(bytes);
+  if (unscaled <= -(10n ** BigInt(precision)) || unscaled >= 10n ** BigInt(precision)) {
+    throw new Error(
+      `invalid value for ${label}: ${bytes.toString('hex')} (${unscaled}), has more than ${precision} digits`
+    );
+  }
+}
+
 /** An integer given as a bigint, an integral number or an integer string; undefined for anything else */
 function toInteger(value: unknown): bigint | undefined {
   if (typeof value === 'bigint') return value;
@@ -104,7 +125,7 @@ function toInteger(value: unknown): bigint | undefined {
  * annotation allows" (LogicalTypes.md). Returns the value to compare for statistics, as a number for INT32 and a
  * bigint for INT64: unsigned values as unsigned, which is their sort order.
  * TIME is left out: it takes { value, unit, isAdjustedToUTC } objects (see createTimeField). UNKNOWN takes no
- * values at all.
+ * values at all. A DECIMAL on BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY takes bytes, checked against the precision.
  */
 export function checkLogicalTypeValue(field: ParquetField, value: unknown): unknown {
   const logicalType = field.logicalType;
@@ -112,6 +133,10 @@ export function checkLogicalTypeValue(field: ParquetField, value: unknown): unkn
   if (logicalType.UNKNOWN) {
     // "The UNKNOWN type can be used to annotate a column that is always null"
     throw new Error(`invalid value for UNKNOWN: ${value}, the column is always null`);
+  }
+  if (logicalType.DECIMAL && (field.primitiveType === 'BYTE_ARRAY' || field.primitiveType === 'FIXED_LEN_BYTE_ARRAY')) {
+    checkDecimalBytes(logicalType.DECIMAL.precision, logicalType.DECIMAL.scale, value);
+    return value;
   }
   if (field.primitiveType !== 'INT32' && field.primitiveType !== 'INT64') return value;
 

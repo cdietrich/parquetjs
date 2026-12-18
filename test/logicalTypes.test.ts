@@ -7,6 +7,8 @@ import {
   DecimalType,
   EnumType,
   FileMetaData,
+  GeographyType,
+  GeometryType,
   Float16Type,
   IntType,
   JsonType,
@@ -395,7 +397,7 @@ describe('Logical type values', function () {
   it('takes only nulls for UNKNOWN', async function () {
     const unknown = new LogicalType({ UNKNOWN: new NullType() });
     await rejects(
-      { type: 'INT32', logicalType: unknown },
+      { type: 'INT32', optional: true, logicalType: unknown },
       42,
       'invalid value for UNKNOWN: 42, the column is always null'
     );
@@ -422,6 +424,101 @@ describe('Logical type values', function () {
       const columnIndex = column.meta_data!.columnIndex;
       if (columnIndex) expect(Buffer.from(columnIndex.max_values[0]).toString('hex'), name).to.equal('f0908080');
     }
+  });
+
+  // Writes the rows and returns the hex min_value/max_value of each column, from the footer as written
+  const footerStatistics = async (schema: ParquetSchema, rows: ParquetRecord[], filename: string) => {
+    const writer = await ParquetWriter.openFile(schema, filename);
+    for (const row of rows) await writer.appendRow(row);
+    await writer.close();
+    return Object.fromEntries(
+      rawFooter(filename).row_groups[0].columns.map((column) => {
+        const statistics = column.meta_data!.statistics;
+        const hex = (value: Buffer | null | undefined) => (value ? Buffer.from(value).toString('hex') : value);
+        return [
+          column.meta_data!.path_in_schema.join('.'),
+          statistics ? [hex(statistics.min_value), hex(statistics.max_value)] : undefined,
+        ];
+      })
+    );
+  };
+
+  it('orders DECIMAL statistics on BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY by the signed value', async function () {
+    const schema = new ParquetSchema({
+      fixed: { type: 'FIXED_LEN_BYTE_ARRAY', typeLength: 2, logicalType: decimal(4, 2) },
+      bytes: { type: 'BYTE_ARRAY', logicalType: decimal(4, 2) },
+    });
+    // -0.01, 0.01, 1.27 and 2.56; as unsigned bytes ffff and ff would be the largest, and 7f larger than 0100
+    const rows = [
+      { fixed: Buffer.from('ffff', 'hex'), bytes: Buffer.from('ff', 'hex') },
+      { fixed: Buffer.from('0001', 'hex'), bytes: Buffer.from('01', 'hex') },
+      { fixed: Buffer.from('007f', 'hex'), bytes: Buffer.from('7f', 'hex') },
+      { fixed: Buffer.from('0100', 'hex'), bytes: Buffer.from('0100', 'hex') },
+    ];
+    expect(await footerStatistics(schema, rows, 'logical-type-decimal-statistics.parquet')).to.deep.equal({
+      fixed: ['ffff', '0100'],
+      bytes: ['ff', '0100'],
+    });
+  });
+
+  it('compares numbers given as strings with the other numbers of a column', async function () {
+    const schema = new ParquetSchema({ int64: { type: 'INT64' }, double: { type: 'DOUBLE' } });
+    const rows = [
+      { int64: 10, double: 10 },
+      { int64: '5', double: '5.5' },
+      { int64: 20, double: 20 },
+    ];
+    expect(await footerStatistics(schema, rows, 'logical-type-mixed-statistics.parquet')).to.deep.equal({
+      int64: ['0500000000000000', '1400000000000000'],
+      double: ['0000000000001640', '0000000000003440'],
+    });
+  });
+
+  it('writes no statistics for GEOMETRY and GEOGRAPHY, which have no sort order', async function () {
+    const schema = new ParquetSchema({
+      geometry: { type: 'BYTE_ARRAY', logicalType: new LogicalType({ GEOMETRY: new GeometryType() }) },
+      geography: { type: 'BYTE_ARRAY', logicalType: new LogicalType({ GEOGRAPHY: new GeographyType() }) },
+    });
+    const rows = [{ geometry: Buffer.from('01', 'hex'), geography: Buffer.from('02', 'hex') }];
+    expect(await footerStatistics(schema, rows, 'logical-type-geo-statistics.parquet')).to.deep.equal({
+      geometry: undefined,
+      geography: undefined,
+    });
+  });
+
+  it('checks DECIMAL bytes on BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY against the precision', async function () {
+    const fixed: FieldDefinition = { type: 'FIXED_LEN_BYTE_ARRAY', typeLength: 2, logicalType: decimal(4, 0) };
+    await rejects(
+      fixed,
+      Buffer.from('7fff', 'hex'),
+      'invalid value for DECIMAL(4, 0): 7fff (32767), has more than 4 digits'
+    );
+    await rejects(
+      fixed,
+      Buffer.from('d8f0', 'hex'),
+      'invalid value for DECIMAL(4, 0): d8f0 (-10000), has more than 4 digits'
+    );
+    await rejects(
+      fixed,
+      1234,
+      'invalid value for DECIMAL(4, 0): 1234, expected the unscaled value as big-endian bytes'
+    );
+    await write(fixed, Buffer.from('270f', 'hex'));
+    await write({ type: 'BYTE_ARRAY', logicalType: decimal(4, 0) }, Buffer.from('d8f1', 'hex'));
+  });
+
+  it('writes the VARIANT specification version 1 when none is given', async function () {
+    const schema = new ParquetSchema({
+      variant: {
+        logicalType: new LogicalType({ VARIANT: new VariantType() }),
+        fields: { metadata: { type: 'BYTE_ARRAY' }, value: { type: 'BYTE_ARRAY' } },
+      },
+    });
+    const writer = await ParquetWriter.openFile(schema, 'logical-type-variant.parquet');
+    await writer.appendRow({ variant: { metadata: Buffer.from('010000', 'hex'), value: Buffer.from('00', 'hex') } });
+    await writer.close();
+    const element = rawFooter('logical-type-variant.parquet').schema.find((e: SchemaElement) => e.name === 'variant')!;
+    expect(element.logicalType!.VARIANT!.specification_version).to.equal(1);
   });
 
   it('rejects values that are not integers on INT32/INT64', async function () {
@@ -628,6 +725,11 @@ const INVALID_FIELDS: [string, FieldDefinition, string | RegExp][] = [
     'TIMESTAMP on FIXED_LEN_BYTE_ARRAY(12), which parquetjs does not support yet',
     { type: 'FIXED_LEN_BYTE_ARRAY', typeLength: 12, logicalType: timestamp(true, NANOS) },
     'invalid logical type TIMESTAMP for Column: col, on primitive type FIXED_LEN_BYTE_ARRAY is not supported yet',
+  ],
+  [
+    'a required UNKNOWN field',
+    { type: 'INT32', logicalType: new LogicalType({ UNKNOWN: new NullType() }) },
+    'invalid logical type UNKNOWN for Column: col, the column is always null, so the field can not be required',
   ],
   [
     'LIST on a group without a repeated group',

@@ -205,8 +205,12 @@ function buildFields(schema: SchemaDefinition, rLevelParentMax?: number, dLevelP
       path: path.concat([name]),
       repetitionType: repetitionType,
       encoding: opts.encoding,
-      // Min and max would be compared as bytes, but readers order FLOAT16 numerically
-      statistics: opts.logicalType?.FLOAT16 ? false : opts.statistics,
+      // Readers order FLOAT16 numerically, but min and max would be compared as bytes. GEOMETRY and GEOGRAPHY have
+      // no sort order, so LogicalTypes.md says "no min/max statistics should be saved".
+      statistics:
+        opts.logicalType?.FLOAT16 || opts.logicalType?.GEOMETRY || opts.logicalType?.GEOGRAPHY
+          ? false
+          : opts.statistics,
       compression: opts.compression,
       precision: opts.precision,
       scale: opts.scale,
@@ -369,6 +373,11 @@ function errorsForLogicalType(
     errors.push(`${prefix}, on primitive type FIXED_LEN_BYTE_ARRAY is not supported yet, use INT64`);
   } else if (!field.primitiveType || !primitiveTypes.includes(field.primitiveType)) {
     errors.push(`${prefix}, can not annotate primitive type ${field.primitiveType}`);
+  }
+
+  // A required column would need a value in every row, but UNKNOWN takes only nulls
+  if (name === 'UNKNOWN' && field.repetitionType === 'REQUIRED') {
+    errors.push(`${prefix}, the column is always null, so the field can not be required`);
   }
 
   const typeLength = TYPE_LENGTH_BY_LOGICAL_TYPE[name];
