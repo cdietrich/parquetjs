@@ -398,6 +398,10 @@ function encodeStatisticsValue(value: any, column: ParquetField | Options) {
   } else {
     value = parquet_types.toStoredLogicalTypeValue(column, value);
   }
+  if (typeof value === 'string' && column.primitiveType === 'BYTE_ARRAY') {
+    // As the values are written. Thrift would otherwise write the low byte of each UTF-16 code unit.
+    value = Buffer.from(value, 'utf8');
+  }
   if (column.primitiveType !== 'BYTE_ARRAY') {
     value = encodeValues(column.primitiveType!, 'PLAIN', [value], column);
   }
@@ -420,17 +424,29 @@ function encodeStatistics(statistics: parquet_thrift.Statistics, column: Parquet
   return new parquet_thrift.Statistics(statistics);
 }
 
-function compareStatisticsBuffer<T extends Uint8Array>(
+/**
+ * Bytes to compare a value by: buffers as they are, and strings as UTF-8, the unsigned byte-wise order of STRING,
+ * ENUM, JSON and BSON. JavaScript compares strings by UTF-16 code units, which orders U+E000 after U+10000.
+ */
+function statisticsBytes(value: unknown): Uint8Array | undefined {
+  if (typeof value === 'string') return Buffer.from(value, 'utf8');
+  return parquet_types.isUint8Array(value) ? value : undefined;
+}
+
+function compareStatisticsBytes<T>(
   potential: T,
+  bytes: Uint8Array,
   statistics: parquet_thrift.Statistics
 ): { min_value?: T; max_value?: T } {
   const result: { min_value?: T; max_value?: T } = {};
+  const max = statisticsBytes(statistics.max_value);
+  const min = statisticsBytes(statistics.min_value);
   // === 1 means the first value is greater
-  if (statistics.max_value !== undefined && Buffer.compare(potential, statistics.max_value) === 1) {
+  if (max && Buffer.compare(bytes, max) === 1) {
     result.max_value = potential;
   }
   // Flip the order for min
-  if (statistics.min_value !== undefined && Buffer.compare(statistics.min_value, potential) === 1) {
+  if (min && Buffer.compare(min, bytes) === 1) {
     result.min_value = potential;
   }
   return result;
@@ -456,7 +472,8 @@ function compareStatistics<T extends Uint8Array | number | string | bigint | boo
   potential: T,
   statistics: parquet_thrift.Statistics
 ): { min_value?: T; max_value?: T } {
-  if (parquet_types.isUint8Array(potential)) return compareStatisticsBuffer(potential, statistics);
+  const bytes = statisticsBytes(potential);
+  if (bytes) return compareStatisticsBytes(potential, bytes, statistics);
   return compareStatisticsGtLt(potential, statistics);
 }
 

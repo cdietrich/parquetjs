@@ -358,13 +358,16 @@ function errorsForLogicalType(
     if (!GROUP_LOGICAL_TYPES.includes(name)) {
       errors.push(`${prefix}, can not annotate a group`);
     }
-    const structureError = (name === 'LIST' || name === 'MAP') && errorForListOrMapStructure(name, field);
+    const structureError = errorForGroupStructure(name, field);
     if (structureError) errors.push(`${prefix}, ${structureError}`);
     return errors;
   }
 
   const primitiveTypes = PRIMITIVE_TYPES_BY_LOGICAL_TYPE[name]?.(normalized) ?? [];
-  if (!field.primitiveType || !primitiveTypes.includes(field.primitiveType)) {
+  if (name === 'TIMESTAMP' && field.primitiveType === 'FIXED_LEN_BYTE_ARRAY') {
+    // LogicalTypes.md allows a 96-bit FIXED_LEN_BYTE_ARRAY(12), but parquetjs can't write or order those values
+    errors.push(`${prefix}, on primitive type FIXED_LEN_BYTE_ARRAY is not supported yet, use INT64`);
+  } else if (!field.primitiveType || !primitiveTypes.includes(field.primitiveType)) {
     errors.push(`${prefix}, can not annotate primitive type ${field.primitiveType}`);
   }
 
@@ -398,21 +401,51 @@ function errorsForLogicalType(
 }
 
 /**
- * The 3-level structure LogicalTypes.md requires below a LIST or MAP group: a single repeated group, holding one
- * element field (LIST), or a required key field and an optional value field (MAP).
+ * The structure LogicalTypes.md requires below a LIST, MAP or VARIANT group:
+ * - LIST: `<required|optional> group (LIST) { repeated group list { <required|optional> element } }`
+ * - MAP: `<required|optional> group (MAP) { repeated group key_value { required key; <required|optional> value } }`,
+ *   where value may be left out
+ * - VARIANT: `group (VARIANT) { required binary metadata; required binary value }`; value may be optional only
+ *   next to a shredded typed_value field
  */
-function errorForListOrMapStructure(name: 'LIST' | 'MAP', field: ParquetField): string | undefined {
+function errorForGroupStructure(name: string, field: ParquetField): string | undefined {
   const children = Object.values(field.fields ?? {});
-  const repeated = children[0];
-  if (children.length !== 1 || repeated.repetitionType !== 'REPEATED' || !repeated.isNested) {
-    return 'must contain a single repeated group';
+
+  if (name === 'VARIANT') {
+    const { metadata, value, typed_value } = field.fields ?? {};
+    if (metadata?.primitiveType !== 'BYTE_ARRAY' || metadata.repetitionType !== 'REQUIRED') {
+      return 'must contain a required BYTE_ARRAY field named metadata';
+    }
+    const valueRepetitions = typed_value ? ['REQUIRED', 'OPTIONAL'] : ['REQUIRED'];
+    if (value?.primitiveType !== 'BYTE_ARRAY' || !valueRepetitions.includes(value.repetitionType)) {
+      return 'must contain a BYTE_ARRAY field named value, required unless the group also has a typed_value field';
+    }
+    return undefined;
   }
-  const fields = Object.values(repeated.fields ?? {});
-  if (name === 'LIST' && fields.length !== 1) {
-    return 'the repeated group must contain a single element field';
+
+  if (name !== 'LIST' && name !== 'MAP') return undefined;
+  if (field.repetitionType === 'REPEATED') {
+    return 'must be required or optional, not repeated';
   }
-  if (name === 'MAP' && (fields.length > 2 || repeated.fields?.key?.repetitionType !== 'REQUIRED')) {
-    return 'the repeated group must contain a required key field and at most a value field';
+  const middleName = name === 'LIST' ? 'list' : 'key_value';
+  const middle = children[0];
+  if (children.length !== 1 || middle.name !== middleName || middle.repetitionType !== 'REPEATED' || !middle.isNested) {
+    return `must contain a single repeated group named ${middleName}`;
+  }
+
+  const fields = Object.values(middle.fields ?? {});
+  if (name === 'LIST') {
+    if (fields.length !== 1 || fields[0].name !== 'element' || fields[0].repetitionType === 'REPEATED') {
+      return 'the list group must contain a single required or optional field named element';
+    }
+    return undefined;
+  }
+  const [key, value] = fields;
+  if (key?.name !== 'key' || key.repetitionType !== 'REQUIRED') {
+    return 'the key_value group must contain a required field named key, as its first field';
+  }
+  if (fields.length > 2 || (value && (value.name !== 'value' || value.repetitionType === 'REPEATED'))) {
+    return 'the key_value group may only contain a required or optional field named value after key';
   }
   return undefined;
 }
@@ -426,7 +459,8 @@ function maxDecimalPrecision(field: ParquetField): number {
       return 18;
     case 'FIXED_LEN_BYTE_ARRAY':
       // log10(2^(8n-1) - 1), computed from the exponent so that wide fields don't overflow to Infinity
-      return field.typeLength ? Math.floor((8 * field.typeLength - 1) * Math.log10(2)) : 0;
+      // A missing typeLength is already reported for the field
+      return field.typeLength ? Math.floor((8 * field.typeLength - 1) * Math.log10(2)) : Infinity;
     default:
       return Infinity;
   }

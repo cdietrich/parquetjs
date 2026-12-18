@@ -132,6 +132,9 @@ var schema = new parquet.ParquetSchema({
 - `ParquetReader` reads these columns back as their primitive values; it doesn't apply the logical type yet.
 - Unsigned 32- and 64-bit `INTEGER` values take the full unsigned range. They are stored with the same bits as a signed value, which is how `ParquetReader` reads them back (`2 ** 32 - 1` as `-1`); that signed value is accepted when writing too.
 - `FLOAT16` columns are written without statistics, even with `statistics: true`, because min and max would be compared as bytes.
+- `UNKNOWN` columns take only nulls.
+- `LIST`, `MAP` and `VARIANT` need the group structure LogicalTypes.md describes, including its field names (`list`/`element`, `key_value`/`key`/`value`, `metadata`/`value`).
+- `TIMESTAMP` is supported on `INT64` only, not on the 12-byte `FIXED_LEN_BYTE_ARRAY` the specification also allows.
 
 ### Helper Functions
 

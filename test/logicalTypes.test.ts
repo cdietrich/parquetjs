@@ -15,6 +15,7 @@ import {
   MapType,
   MicroSeconds,
   MilliSeconds,
+  NullType,
   NanoSeconds,
   SchemaElement,
   ColumnChunk,
@@ -23,6 +24,7 @@ import {
   TimeType,
   TimeUnit,
   UUIDType,
+  VariantType,
 } from '../gen-nodejs/parquet_types';
 import { FieldDefinition, ParquetRecord } from '../lib/declare';
 import * as parquet_util from '../lib/util';
@@ -390,6 +392,38 @@ describe('Logical type values', function () {
     );
   });
 
+  it('takes only nulls for UNKNOWN', async function () {
+    const unknown = new LogicalType({ UNKNOWN: new NullType() });
+    await rejects(
+      { type: 'INT32', logicalType: unknown },
+      42,
+      'invalid value for UNKNOWN: 42, the column is always null'
+    );
+    await write({ type: 'INT32', optional: true, logicalType: unknown }, undefined);
+  });
+
+  it('orders and writes string statistics as UTF-8 bytes', async function () {
+    // JavaScript orders U+10000 (a surrogate pair) before U+E000; UTF-8 bytes order it after
+    const values = ['\uE000', '\u{10000}', 'é', '\uE000'];
+    const schema = new ParquetSchema({
+      string: { type: 'BYTE_ARRAY', logicalType: new LogicalType({ STRING: new StringType() }) },
+      utf8: { type: 'UTF8' },
+    });
+    const writer = await ParquetWriter.openFile(schema, 'logical-type-string-statistics.parquet');
+    for (const value of values) await writer.appendRow({ string: value, utf8: value });
+    await writer.close();
+
+    for (const column of rawFooter('logical-type-string-statistics.parquet').row_groups[0].columns) {
+      const statistics = column.meta_data!.statistics!;
+      const name = column.meta_data!.path_in_schema.join('.');
+      expect(Buffer.from(statistics.min_value).toString('hex'), name).to.equal('c3a9');
+      expect(Buffer.from(statistics.max_value).toString('hex'), name).to.equal('f0908080');
+      expect(Number(statistics.distinct_count), name).to.equal(3);
+      const columnIndex = column.meta_data!.columnIndex;
+      if (columnIndex) expect(Buffer.from(columnIndex.max_values[0]).toString('hex'), name).to.equal('f0908080');
+    }
+  });
+
   it('rejects values that are not integers on INT32/INT64', async function () {
     const timestamp = new LogicalType({
       TIMESTAMP: new TimestampType({ isAdjustedToUTC: true, unit: MICROS }),
@@ -523,12 +557,12 @@ const INVALID_FIELDS: [string, FieldDefinition, string | RegExp][] = [
     /^invalid schema for type: FIXED_LEN_BYTE_ARRAY, for Column: col, typeLength is required$/,
   ],
   [
-    'a DECIMAL on FIXED_LEN_BYTE_ARRAY without typeLength',
+    'a DECIMAL on FIXED_LEN_BYTE_ARRAY without typeLength, reported once',
     {
       type: 'FIXED_LEN_BYTE_ARRAY',
       logicalType: new LogicalType({ DECIMAL: new DecimalType({ precision: 30, scale: 2 }) }),
     },
-    'invalid schema for type: FIXED_LEN_BYTE_ARRAY, for Column: col, typeLength is required',
+    /^invalid schema for type: FIXED_LEN_BYTE_ARRAY, for Column: col, typeLength is required$/,
   ],
   [
     'TIME without a unit',
@@ -591,9 +625,31 @@ const INVALID_FIELDS: [string, FieldDefinition, string | RegExp][] = [
     'invalid logical type for Column: col, Required field isAdjustedToUTC is unset!',
   ],
   [
+    'TIMESTAMP on FIXED_LEN_BYTE_ARRAY(12), which parquetjs does not support yet',
+    { type: 'FIXED_LEN_BYTE_ARRAY', typeLength: 12, logicalType: timestamp(true, NANOS) },
+    'invalid logical type TIMESTAMP for Column: col, on primitive type FIXED_LEN_BYTE_ARRAY is not supported yet',
+  ],
+  [
     'LIST on a group without a repeated group',
     { logicalType: new LogicalType({ LIST: new ListType() }), fields: { element: { type: 'INT32' } } },
-    'invalid logical type LIST for Column: col, must contain a single repeated group',
+    'invalid logical type LIST for Column: col, must contain a single repeated group named list',
+  ],
+  [
+    'LIST whose repeated group is not named list',
+    {
+      logicalType: new LogicalType({ LIST: new ListType() }),
+      fields: { items: { repeated: true, fields: { element: { type: 'INT32' } } } },
+    },
+    'invalid logical type LIST for Column: col, must contain a single repeated group named list',
+  ],
+  [
+    'a repeated LIST group',
+    {
+      repeated: true,
+      logicalType: new LogicalType({ LIST: new ListType() }),
+      fields: { list: { repeated: true, fields: { element: { type: 'INT32' } } } },
+    },
+    'invalid logical type LIST for Column: col, must be required or optional, not repeated',
   ],
   [
     'LIST with two element fields',
@@ -601,7 +657,15 @@ const INVALID_FIELDS: [string, FieldDefinition, string | RegExp][] = [
       logicalType: new LogicalType({ LIST: new ListType() }),
       fields: { list: { repeated: true, fields: { a: { type: 'INT32' }, b: { type: 'INT32' } } } },
     },
-    'invalid logical type LIST for Column: col, the repeated group must contain a single element field',
+    'invalid logical type LIST for Column: col, the list group must contain a single required or optional field named element',
+  ],
+  [
+    'LIST with a repeated element',
+    {
+      logicalType: new LogicalType({ LIST: new ListType() }),
+      fields: { list: { repeated: true, fields: { element: { type: 'INT32', repeated: true } } } },
+    },
+    'invalid logical type LIST for Column: col, the list group must contain a single required or optional field named element',
   ],
   [
     'MAP with an optional key',
@@ -609,7 +673,43 @@ const INVALID_FIELDS: [string, FieldDefinition, string | RegExp][] = [
       logicalType: new LogicalType({ MAP: new MapType() }),
       fields: { key_value: { repeated: true, fields: { key: { type: 'UTF8', optional: true } } } },
     },
-    'invalid logical type MAP for Column: col, the repeated group must contain a required key field',
+    'invalid logical type MAP for Column: col, the key_value group must contain a required field named key, as its first field',
+  ],
+  [
+    'MAP with the value before the key',
+    {
+      logicalType: new LogicalType({ MAP: new MapType() }),
+      fields: {
+        key_value: { repeated: true, fields: { value: { type: 'INT32', optional: true }, key: { type: 'UTF8' } } },
+      },
+    },
+    'invalid logical type MAP for Column: col, the key_value group must contain a required field named key, as its first field',
+  ],
+  [
+    'MAP with a third field',
+    {
+      logicalType: new LogicalType({ MAP: new MapType() }),
+      fields: {
+        key_value: {
+          repeated: true,
+          fields: { key: { type: 'UTF8' }, value: { type: 'INT32' }, extra: { type: 'INT32' } },
+        },
+      },
+    },
+    'invalid logical type MAP for Column: col, the key_value group may only contain a required or optional field named value after key',
+  ],
+  [
+    'VARIANT without metadata',
+    { logicalType: new LogicalType({ VARIANT: new VariantType() }), fields: { value: { type: 'BYTE_ARRAY' } } },
+    'invalid logical type VARIANT for Column: col, must contain a required BYTE_ARRAY field named metadata',
+  ],
+  [
+    'VARIANT with an optional value but no typed_value',
+    {
+      logicalType: new LogicalType({ VARIANT: new VariantType() }),
+      fields: { metadata: { type: 'BYTE_ARRAY' }, value: { type: 'BYTE_ARRAY', optional: true } },
+    },
+    'invalid logical type VARIANT for Column: col, must contain a BYTE_ARRAY field named value, required unless',
   ],
 ];
 
@@ -625,6 +725,32 @@ describe('Logical type validation', function () {
       () => new ParquetSchema({ a: { fields: { b: { fields: { c: { type: 'UNKNOWN' as 'INT32' } } } } } }),
       'Invalid parquet type: UNKNOWN, for Column: a.b.c'
     );
+  });
+
+  it('accepts the LIST, MAP and VARIANT structures LogicalTypes.md describes', function () {
+    new ParquetSchema({
+      list: {
+        logicalType: new LogicalType({ LIST: new ListType() }),
+        fields: { list: { repeated: true, fields: { element: { type: 'INT32', optional: true } } } },
+      },
+      set: {
+        optional: true,
+        logicalType: new LogicalType({ MAP: new MapType() }),
+        fields: { key_value: { repeated: true, fields: { key: { type: 'UTF8' } } } },
+      },
+      variant: {
+        logicalType: new LogicalType({ VARIANT: new VariantType() }),
+        fields: { metadata: { type: 'BYTE_ARRAY' }, value: { type: 'BYTE_ARRAY' } },
+      },
+      shredded: {
+        logicalType: new LogicalType({ VARIANT: new VariantType() }),
+        fields: {
+          metadata: { type: 'BYTE_ARRAY' },
+          value: { type: 'BYTE_ARRAY', optional: true },
+          typed_value: { type: 'INT64', optional: true },
+        },
+      },
+    });
   });
 
   it('reports a DECIMAL precision too large for INT64 once', function () {

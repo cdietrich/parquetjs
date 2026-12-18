@@ -103,11 +103,16 @@ function toInteger(value: unknown): bigint | undefined {
  * and the integer must fit the logical type: "Implementations must not write values that are larger than the
  * annotation allows" (LogicalTypes.md). Returns the value to compare for statistics, as a number for INT32 and a
  * bigint for INT64: unsigned values as unsigned, which is their sort order.
- * TIME is left out: it takes { value, unit, isAdjustedToUTC } objects (see createTimeField).
+ * TIME is left out: it takes { value, unit, isAdjustedToUTC } objects (see createTimeField). UNKNOWN takes no
+ * values at all.
  */
 export function checkLogicalTypeValue(field: ParquetField, value: unknown): unknown {
   const logicalType = field.logicalType;
   if (!logicalType || field.originalType || logicalType.TIME) return value;
+  if (logicalType.UNKNOWN) {
+    // "The UNKNOWN type can be used to annotate a column that is always null"
+    throw new Error(`invalid value for UNKNOWN: ${value}, the column is always null`);
+  }
   if (field.primitiveType !== 'INT32' && field.primitiveType !== 'INT64') return value;
 
   const { INTEGER, DECIMAL } = logicalType;
